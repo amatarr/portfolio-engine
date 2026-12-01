@@ -135,6 +135,12 @@ Vol, or underlying price changes so its shared selection and live quote values s
 Analysis tabs compute only when opened, using the latest prices ("Prices as of" caption). **Greek Summary by Tenor** shows current Greeks by underlying contract, expandable futures and
 option tenors, and a total row. It uses each option's editable Current Vol and current underlying price.
 Use the refresh button next to the commodity selector to fetch fresh live quotes and recalculate the summary.
+**Position Analysis** narrows the active portfolio by commodity, tenor, and netted risk instrument. Its
+**Net Position** mode shows the selected instrument's Greeks at its signed net quantity; **Incremental**
+shows the Greeks at a manually entered signed integer contract quantity (default 1), using the same market
+inputs. For grouped option lots with different Current Vol values, Incremental uses their
+absolute-quantity-weighted volatility. In the Position selector, futures appear first, followed by options
+in ascending strike order.
 The Payoff Diagram defaults to a -10% to +10% futures-price range in 2-percentage-point increments.
 The **Price Ladder**,
 **Vol Ladder** and **Decay Ladder**

@@ -1,5 +1,6 @@
 import copy
 import math
+from datetime import datetime
 from decimal import Decimal
 
 import pandas as pd
@@ -946,6 +947,156 @@ def _report_by_contract_tenor(legs, market, descriptive_labels=False):
     df = pd.DataFrame(rows).set_index("Tenor")
     df.loc["Total"] = df.sum()
     return df
+
+
+def risk_instrument_key(leg, contract):
+    if isinstance(leg, Future):
+        return (contract, "Future")
+
+    expiry = leg.expiry_date
+    if isinstance(expiry, datetime):
+        expiry = expiry.date()
+    if expiry is None:
+        expiry = ("days", int(leg.expiry_days))
+    return (
+        contract,
+        "Call" if leg.option_type == "call" else "Put",
+        leg.strike,
+        expiry,
+    )
+
+
+def _position_analysis_unit_portfolio(legs, contract):
+    first = legs[0]
+    portfolio = Portfolio()
+    if isinstance(first, Future):
+        portfolio.add(Future(1, contract))
+        return portfolio
+
+    weights = [
+        (leg.volatility, abs(float(leg.quantity)))
+        for leg in legs
+        if float(leg.quantity) != 0
+    ]
+    weight_total = sum(weight for _, weight in weights)
+    volatility = (
+        sum(vol * weight for vol, weight in weights) / weight_total
+        if weight_total
+        else first.volatility
+    )
+    portfolio.add(AmericanOption(
+        quantity=1,
+        strike=first.strike,
+        expiry_days=first.expiry_days,
+        option_type=first.option_type,
+        volatility=volatility,
+        contract=contract,
+        option_month=first.option_month,
+        expiry_date=first.expiry_date,
+    ))
+    return portfolio
+
+
+def position_analysis_groups(portfolio, position_meta=None):
+    """Group active portfolio legs by commodity, tenor, and net risk instrument."""
+
+    grouped = {}
+    metadata = position_meta or []
+    for position_index, position in enumerate(portfolio.positions):
+        legs = position.legs if isinstance(position, Structure) else [position]
+        fallback_contract = (
+            metadata[position_index].get("contract")
+            if position_index < len(metadata)
+            else None
+        )
+        for leg in legs:
+            contract = leg.contract or fallback_contract
+            commodity = commodity_from_contract(contract, fallback=None)
+            if commodity is None:
+                continue
+            expiry_days = None if isinstance(leg, Future) else int(leg.expiry_days)
+            tenor_key = (commodity, contract, expiry_days)
+            tenor = grouped.setdefault(tenor_key, {})
+            risk_key = risk_instrument_key(leg, contract)
+            risk_group = tenor.setdefault(risk_key, [])
+            risk_group.append(leg)
+
+    results = []
+    tenor_keys = sorted(
+        grouped,
+        key=lambda key: (
+            key[0],
+            _contract_sort_key(key[1]),
+            -1 if key[2] is None else key[2],
+        ),
+    )
+    for commodity, contract, expiry_days in tenor_keys:
+        risk_groups = grouped[(commodity, contract, expiry_days)]
+        tenor_portfolio = Portfolio()
+        for legs in risk_groups.values():
+            for leg in legs:
+                tenor_portfolio.add(leg)
+        if expiry_days is None:
+            tenor_label = f"{contract} Futures"
+        else:
+            option_month = _option_month_for_bucket(
+                tenor_portfolio, contract, expiry_days
+            )
+            month_label = f"{option_month} " if option_month else ""
+            tenor_label = (
+                f"{month_label}Options ({expiry_days}d, {contract})"
+            )
+
+        positions = []
+        for risk_key, legs in risk_groups.items():
+            instrument = legs[0]
+            net_quantity = sum(float(leg.quantity) for leg in legs)
+            net_portfolio = Portfolio()
+            for leg in legs:
+                net_portfolio.add(leg)
+
+            if isinstance(instrument, Future):
+                position_label = f"{contract} Future"
+            else:
+                expiry = instrument.expiry_date
+                if isinstance(expiry, datetime):
+                    expiry = expiry.date()
+                expiry_label = (
+                    expiry.strftime("%b %d, %Y")
+                    if expiry is not None
+                    else f"{instrument.expiry_days}d"
+                )
+                position_label = (
+                    f"{contract} {instrument.option_type.title()} "
+                    f"{instrument.strike:g} ({expiry_label})"
+                )
+
+            positions.append({
+                "key": risk_key,
+                "label": position_label,
+                "quantity": net_quantity,
+                "portfolio": net_portfolio,
+                "unit_portfolio": _position_analysis_unit_portfolio(
+                    legs, contract
+                ),
+            })
+
+        positions.sort(
+            key=lambda item: (
+                item["key"][1] != "Future",
+                float(item["key"][2]) if len(item["key"]) > 2 else 0,
+                str(item["key"][1]),
+                str(item["key"][3]) if len(item["key"]) > 3 else "",
+            )
+        )
+        results.append({
+            "commodity": commodity,
+            "contract": contract,
+            "expiry_days": expiry_days,
+            "label": tenor_label,
+            "positions": positions,
+        })
+    return results
 
 
 _STRESS_GREEKS = {

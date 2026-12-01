@@ -1,3 +1,4 @@
+import copy
 import io
 import logging
 import math
@@ -34,6 +35,8 @@ from vol_calculator import (
     commodity_decay_ladder,
     report_by_tenor,
     report_by_tenor_groups,
+    position_analysis_groups,
+    risk_instrument_key as _risk_instrument_key,
     breakevens_quadratic,
     breakevens_numerical,
     breakeven_curve,
@@ -568,23 +571,6 @@ def _position_contract(pos):
 
 def _position_leg(position, leg_index):
     return position.legs[leg_index] if isinstance(position, Structure) else position
-
-
-def _risk_instrument_key(leg, contract):
-    if isinstance(leg, Future):
-        return (contract, "Future")
-
-    expiry = leg.expiry_date
-    if isinstance(expiry, datetime):
-        expiry = expiry.date()
-    if expiry is None:
-        expiry = ("days", int(leg.expiry_days))
-    return (
-        contract,
-        "Call" if leg.option_type == "call" else "Put",
-        leg.strike,
-        expiry,
-    )
 
 
 def _weighted_average(rows, column):
@@ -1886,6 +1872,7 @@ with st.expander("Quick start -- how to use this tool", expanded=False):
    *Remove Selected* to take them out.
 3. **Read the tabs** left to right: *Greeks* (sensitivities) -> *Ladders / Surface / Stress*
    (how risk changes if the market moves) -> *Payoff / Breakevens* (profit and loss shape).
+   Use *Position Analysis* to inspect one netted instrument at net-position or incremental quantity scale.
    Each tab has a short *What is this?* box.
 
 Units: Delta and Gamma are in contracts; Vega, Theta, Rho and Value are in $K using the contract multiplier.
@@ -2675,6 +2662,21 @@ if any(_is_expired_option(leg) for leg in _option_legs(portfolio)):
             _live_book.add(_pos)
     portfolio = _live_book
 
+_position_analysis_groups = position_analysis_groups(
+    portfolio, st.session_state.position_meta
+)
+_position_analysis_commodities = {
+    group["commodity"] for group in _position_analysis_groups
+}
+_position_analysis_tenors = {
+    group["label"] for group in _position_analysis_groups
+}
+_position_analysis_positions = {
+    position["label"]
+    for group in _position_analysis_groups
+    for position in group["positions"]
+}
+
 # A closed tab doesn't render its inputs, and Streamlit forgets the state
 # of inputs that aren't rendered -- so each tab's settings are re-stored
 # every run (defaults set here, not on the widgets) to survive tab switches.
@@ -2685,6 +2687,8 @@ _TAB_INPUT_DEFAULTS = {
     "payoff_steps": "0,30,60",
     "be_days": 1, "be_range": 30,
     "payoff_range": 10,
+    "position_analysis_mode": "Net Position",
+    "position_analysis_quantity": 1,
 }
 _TAB_SELECTOR_OPTIONS = {
     **{k: set(_contracts_in_portfolio(portfolio)) for k in (
@@ -2718,6 +2722,10 @@ _TAB_SELECTOR_OPTIONS = {
     "surface_metric": None,
     "strike_weight": None,
     "strike_commodity": set(_strike_map_commodities(portfolio)),
+    "position_analysis_commodity": _position_analysis_commodities,
+    "position_analysis_tenor": _position_analysis_tenors,
+    "position_analysis_position": _position_analysis_positions,
+    "position_analysis_mode": {"Net Position", "Incremental"},
 }
 for _key, _default in _TAB_INPUT_DEFAULTS.items():
     st.session_state[_key] = st.session_state.get(_key, _default)
@@ -2731,7 +2739,7 @@ for _key, _options in _TAB_SELECTOR_OPTIONS.items():
 
 _TAB_LABELS = [
     "Greeks", "Price Ladder", "Vol Ladder", "Decay Ladder", "Surface",
-    "Stress", "Strike Map", "Payoff", "Breakevens",
+    "Stress", "Strike Map", "Payoff", "Breakevens", "Position Analysis",
 ]
 try:
     # Only the open tab computes, and switching tabs reruns the page, so
@@ -3378,4 +3386,117 @@ with tabs[8]:
                 "(move × √365 / price): the vol the market has to realise for gamma to pay for theta. "
                 "Compare it with your options' average Current Vol. ATM IV fills in once a market "
                 "option-vol feed is connected."
+            )
+
+with tabs[9]:
+    if tab_open[9]:
+        st.subheader("Position Analysis")
+        _prices_as_of_caption()
+        _tab_help(
+            "Inspect the Greeks for one netted risk instrument in the active portfolio. "
+            "Filter by commodity and tenor, then choose a position. **Net Position** uses "
+            "the signed net quantity in the portfolio; **Incremental** shows the Greeks for "
+            "a manually selected signed contract quantity (default 1). Both use the current "
+            "market inputs and the same Greek units as the summary."
+        )
+
+        if not _position_analysis_groups:
+            st.info("Add active positions to analyze their Greeks.")
+        else:
+            available_commodities = [
+                commodity for commodity in COMMODITIES
+                if commodity in _position_analysis_commodities
+            ]
+            controls = st.columns([1, 1.6, 2, 1.5], gap="small")
+            with controls[0]:
+                selected_commodity = st.selectbox(
+                    "Commodity",
+                    available_commodities,
+                    key="position_analysis_commodity",
+                )
+
+            commodity_tenors = [
+                group for group in _position_analysis_groups
+                if group["commodity"] == selected_commodity
+            ]
+            tenor_options = [group["label"] for group in commodity_tenors]
+            if st.session_state.get("position_analysis_tenor") not in tenor_options:
+                st.session_state.pop("position_analysis_tenor", None)
+            with controls[1]:
+                selected_tenor = st.selectbox(
+                    "Tenor",
+                    tenor_options,
+                    key="position_analysis_tenor",
+                )
+
+            selected_tenor_group = next(
+                group for group in commodity_tenors
+                if group["label"] == selected_tenor
+            )
+            position_options = [
+                position["label"]
+                for position in selected_tenor_group["positions"]
+            ]
+            if st.session_state.get("position_analysis_position") not in position_options:
+                st.session_state.pop("position_analysis_position", None)
+            with controls[2]:
+                selected_position_label = st.selectbox(
+                    "Position",
+                    position_options,
+                    key="position_analysis_position",
+                )
+            selected_position = next(
+                position for position in selected_tenor_group["positions"]
+                if position["label"] == selected_position_label
+            )
+
+            with controls[3]:
+                greek_scale = st.segmented_control(
+                    "Greek scale",
+                    ["Net Position", "Incremental"],
+                    key="position_analysis_mode",
+                    width="stretch",
+                )
+                if greek_scale == "Incremental":
+                    incremental_quantity = int(st.number_input(
+                        "Incremental quantity",
+                        help=(
+                            "Positive values represent long contracts; negative values "
+                            "represent short contracts."
+                        ),
+                        step=1,
+                        format="%d",
+                        key="position_analysis_quantity",
+                    ))
+
+            if greek_scale == "Incremental":
+                analysis_portfolio = copy.deepcopy(
+                    selected_position["unit_portfolio"]
+                )
+                analysis_portfolio.positions[0].quantity = incremental_quantity
+                scale_description = f"incremental quantity {incremental_quantity}"
+            else:
+                analysis_portfolio = selected_position["portfolio"]
+                scale_description = (
+                    f"net quantity {selected_position['quantity']:g}"
+                )
+
+            st.caption(
+                f"{selected_position['label']} — {scale_description}. "
+                "Incremental option Greeks use the absolute-quantity-weighted "
+                "Current Vol when the netted position contains mixed volatilities."
+            )
+            greek_report = GreekEngine.report_dollars(
+                analysis_portfolio,
+                market,
+                contract=selected_tenor_group["contract"],
+            )
+            greek_df = pd.DataFrame([greek_report], index=[greek_scale])
+            st.dataframe(
+                greek_df.style
+                .format(lambda value: f"{value:.2f}")
+                .map(_red_if_negative),
+                width="stretch",
+                height=75,
+                alt="Greeks for the selected position at the chosen scale",
             )
