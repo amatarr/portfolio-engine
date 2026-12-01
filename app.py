@@ -3498,5 +3498,4 @@ with tabs[9]:
                 .map(_red_if_negative),
                 width="stretch",
                 height=75,
-                alt="Greeks for the selected position at the chosen scale",
             )
