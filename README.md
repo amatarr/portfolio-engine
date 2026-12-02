@@ -55,6 +55,9 @@ to confirm first. Above Current Positions, **Portfolio:** names the book on scre
 and its owner, the uploaded CSV or Daily Prop file, or "New (unsaved)" after Clear, with an "edited
 since loaded" badge once positions change. The name is kept in the URL (`?book=...`) so a refresh keeps
 it.
+Downloading under **Manage Portfolio** names the file `<saved portfolio name>_YYYY-MM-DD.csv`.
+Unnamed books and uploaded-but-unsaved files use `Portfolio_YYYY-MM-DD.csv`; the date uses the app
+user's local timezone when available.
 
 One-time setup: run `supabase_saved_portfolios.sql` in the Supabase dashboard (SQL Editor). The app
 uses the existing `supabase_url` / `supabase_anon_key` secrets.

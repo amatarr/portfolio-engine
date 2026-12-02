@@ -39,7 +39,12 @@ from vol_calculator.scenarios import (
     stress_report,
     strike_map,
 )
-from vol_calculator.io import portfolio_to_csv, portfolio_from_csv, export_report
+from vol_calculator.io import (
+    portfolio_to_csv,
+    portfolio_from_csv,
+    portfolio_csv_download_filename,
+    export_report,
+)
 from vol_calculator.rates import fetch_latest_sofr
 from vol_calculator.contracts import (
     COMMODITIES,
@@ -110,6 +115,7 @@ __all__ = [
     "strike_map",
     "portfolio_to_csv",
     "portfolio_from_csv",
+    "portfolio_csv_download_filename",
     "export_report",
     "fetch_latest_sofr",
     "COMMODITIES",

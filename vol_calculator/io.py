@@ -1,4 +1,5 @@
 import os
+import re
 from datetime import date
 
 import pandas as pd
@@ -22,6 +23,23 @@ _FIELDS = [
     "underlying_price",
     "expiry_date",
 ]
+
+
+def portfolio_csv_download_filename(book_source, downloaded_on):
+    """Build a safe dated filename for the active book's CSV download."""
+
+    source_name = book_source.get("name")
+    source_owner = book_source.get("owner")
+    is_saved_portfolio = (
+        source_name
+        and source_owner
+        and source_owner not in ("CSV file", "Daily Prop")
+    )
+    base_name = str(source_name) if is_saved_portfolio else "Portfolio"
+    safe_name = re.sub(r'[<>:"/\\|?*\x00-\x1f]', "_", base_name).strip().rstrip(". ")
+    if not safe_name or not safe_name.strip("_"):
+        safe_name = "Portfolio"
+    return f"{safe_name}_{downloaded_on:%Y-%m-%d}.csv"
 
 
 def portfolio_to_csv(portfolio, path, position_meta=None):

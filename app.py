@@ -49,6 +49,7 @@ from vol_calculator import (
     payoff_curves,
     portfolio_to_csv,
     portfolio_from_csv,
+    portfolio_csv_download_filename,
     fetch_latest_sofr,
     COMMODITIES,
     approx_option_expiry_days,
@@ -2224,8 +2225,23 @@ with st.container(border=True):
                                 )
                                 with open(tmp.name, "rb") as f:
                                     csv_bytes = f.read()
+                                try:
+                                    download_timezone = (
+                                        ZoneInfo(st.context.timezone)
+                                        if st.context.timezone
+                                        else timezone.utc
+                                    )
+                                except Exception:
+                                    download_timezone = timezone.utc
+                                download_filename = portfolio_csv_download_filename(
+                                    _book_source(),
+                                    datetime.now(download_timezone).date(),
+                                )
                             st.download_button(
-                                "Download portfolio CSV", data=csv_bytes, file_name="portfolio.csv", mime="text/csv"
+                                "Download portfolio CSV",
+                                data=csv_bytes,
+                                file_name=download_filename,
+                                mime="text/csv",
                             )
 
             with mc_import:
