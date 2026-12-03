@@ -62,7 +62,7 @@ from vol_calculator import (
     last_trading_date,
     is_expired_contract,
 )
-from vol_calculator import charts
+from vol_calculator import charts, option_chain
 
 logger = logging.getLogger(__name__)
 
@@ -198,6 +198,85 @@ def _load_live_quotes(include_expired=False):
     if include_expired:
         return quotes
     return [q for q in quotes if not is_expired_contract(q["contract"])]
+
+
+_OPTION_QUOTES_TABLE = "OptionQuotes"
+_OPTION_SNAPSHOT_PATH = "_option_quotes_snapshot.json"
+# Rows the pusher stopped refreshing (strikes it no longer streams) are
+# dropped when they are this much older than their chain's newest row.
+_OPTION_ROW_MAX_LAG = timedelta(minutes=5)
+
+
+@st.cache_data(ttl=30)
+def _fetch_option_quotes(url, anon_key):
+
+    from supabase import create_client
+
+    resp = create_client(url, anon_key).table(_OPTION_QUOTES_TABLE).select("*").execute()
+    return resp.data
+
+
+@st.cache_data(ttl=30)
+def _read_option_snapshot():
+    import json
+
+    with open(_OPTION_SNAPSHOT_PATH, encoding="utf-8") as f:
+        return json.load(f).get("rows", [])
+
+
+def _load_option_quotes():
+    """
+    LSEG option prices pushed by push_option_quotes.py: the Supabase
+    OptionQuotes table, else (locally) the pusher's snapshot file, else
+    nothing. Each chain keeps only the rows of the pusher's latest cycle.
+    """
+
+    rows = []
+    url, key = st.secrets.get("supabase_url"), st.secrets.get("supabase_anon_key")
+    if url and key:
+        try:
+            rows = _fetch_option_quotes(url, key)
+        except Exception:
+            rows = []
+    if not rows:
+        try:
+            rows = _read_option_snapshot()
+        except (OSError, ValueError):
+            rows = []
+
+    def stamp(row):
+        try:
+            return datetime.fromisoformat(str(row.get("updated_at")))
+        except ValueError:
+            return None
+
+    newest = {}
+    for row in rows:
+        ts = stamp(row)
+        if ts and (row["chain"] not in newest or ts > newest[row["chain"]]):
+            newest[row["chain"]] = ts
+    return [r for r in rows if stamp(r) and newest[r["chain"]] - stamp(r) <= _OPTION_ROW_MAX_LAG]
+
+
+@st.cache_data(ttl=60 * 60, show_spinner=False)
+def _solve_smiles(rows, rate, today):
+    return option_chain.build_smiles(rows, rate, today)
+
+
+def _option_smiles():
+    """Implied-vol smiles from the LSEG option feed (nearest expiry first per commodity)."""
+
+    rows = _load_option_quotes()
+    if not rows:
+        return []
+    return _solve_smiles(rows, float(st.session_state.market.interest_rate), date.today())
+
+
+def _atm_iv(contract, price, smiles=None):
+    """Market ATM IV (decimal) for a futures contract at the given live price, or None."""
+
+    iv, _ = option_chain.atm_iv_for(_option_smiles() if smiles is None else smiles, contract, price)
+    return iv
 
 
 def _require_password():
@@ -1320,6 +1399,11 @@ def _render_quotes_box():
             st.caption(f"**{label}**")
 
         comm_cols = st.columns(len(contracts_by_commodity), gap="small")
+        try:
+            smiles = _option_smiles()
+        except Exception:
+            logger.exception("Option smiles failed")
+            smiles = []
 
         def _price_for(code):
             # This box always shows the live feed, regardless of whether
@@ -1340,14 +1424,19 @@ def _render_quotes_box():
 
                 # One compact editable table per commodity. Keep it within
                 # its column and size it to show every contract row without
-                # an internal scrollbar. ATM IV has no data source yet.
+                # an internal scrollbar. ATM IV: the contract's nearest option
+                # expiry's smile (LSEG feed) read at the live price, in %.
                 prices = [float(_price_for(code)) for code in codes]
-                quotes_df = pd.DataFrame({"Contract": codes, "Price": prices, "ATM IV": [None] * len(codes)})
+                atm_ivs = []
+                for code, price in zip(codes, prices):
+                    iv = _atm_iv(code, price, smiles)
+                    atm_ivs.append(round(iv * 100, 2) if iv is not None else None)
+                quotes_df = pd.DataFrame({"Contract": codes, "Price": prices, "ATM IV": atm_ivs})
 
                 # A data_editor only uses its data as the default when first
                 # created -- folding the prices into the key makes a live
                 # tick show up instead of the first value sticking.
-                price_signature = "_".join(f"{p:.4f}" for p in prices)
+                price_signature = "_".join(f"{p:.4f}" for p in prices) + "_" + "_".join(str(v) for v in atm_ivs)
                 row_height = 22
                 edited_df = st.data_editor(
                     quotes_df,
@@ -1383,6 +1472,50 @@ def _render_quotes_box():
                             continue
                         del position_price_overrides[code]
                     st.session_state.market.futures_prices[code] = float(edited_price)
+
+
+def _render_vol_smile():
+    """Small chart of the market smile (LSEG option prices) for one expiry at a time."""
+
+    with st.expander("Vol smile (market implied vol by strike)", expanded=False):
+        try:
+            smiles = [s for s in _option_smiles() if s["points"]]
+        except Exception:
+            logger.exception("Option smiles failed")
+            smiles = []
+        if not smiles:
+            st.caption(
+                "No option prices yet. Run push_option_quotes.py with Option Feed Prototype.xlsx open "
+                "in an Excel where the LSEG tab is signed in."
+            )
+            return
+
+        labels = {
+            f"{s['commodity']} {s['option_month']} options on {s['underlying']} "
+            f"(exp {s['expiry']:%d %b}, {s['days']}d)": s
+            for s in smiles
+        }
+        choice = st.selectbox("Expiry", list(labels), key="vol_smile_choice", label_visibility="collapsed")
+        s = labels[choice]
+        live = st.session_state.get("live_quote_prices", {}).get(
+            s["underlying"], st.session_state.market.futures_prices.get(s["underlying"])
+        )
+        atm = option_chain.iv_at(s["points"], live) if live is not None else None
+        st.altair_chart(
+            charts.smile_chart(s["points"], live, atm, s["implied_forward"] or s["futures_price"], s["underlying"]),
+            width="stretch",
+        )
+        try:
+            updated = _format_last_updated(datetime.fromisoformat(s["updated_at"]))
+        except ValueError:
+            updated = s["updated_at"]
+        atm_text = f"**ATM IV {atm * 100:.2f}%** at live {live:,.2f}" if atm is not None else "ATM IV --"
+        st.caption(
+            f"{atm_text} · solved with our American pricer from LSEG mid prices against the futures "
+            f"price the options imply ({(s['implied_forward'] or s['futures_price']):,.2f}, grey line; LSEG "
+            f"futures {s['futures_price']:,.2f}) · OTM side of each strike, call and put averaged near the "
+            f"money · prices updated {updated}"
+        )
 
 
 def _render_saved_portfolios():
@@ -1917,6 +2050,7 @@ with st.container(border=True):
                 st.caption("SOFR unavailable -- using manually entered rate.")
 
         _render_quotes_box()
+        _render_vol_smile()
 
     with col_addleg:
 
@@ -2470,8 +2604,8 @@ def _breakeven_by_contract(portfolio, market):
     One column per contract in the book (commodity order), with the
     contract's own gamma/theta breakeven as a daily move and as the
     annualised vol that move implies (move * sqrt(365) / price), next to
-    its options' average Current Vol. ATM IV stays blank until a market
-    option-vol feed exists.
+    its options' average Current Vol and the market ATM IV (LSEG option
+    feed, nearest expiry, read at the contract's current price).
     """
 
     commodity_order = {commodity: index for index, commodity in enumerate(COMMODITIES)}
@@ -2479,6 +2613,12 @@ def _breakeven_by_contract(portfolio, market):
         _contracts_in_portfolio(portfolio),
         key=lambda c: (commodity_order.get(_commodity_from_contract(c), len(commodity_order)), c),
     )
+
+    try:
+        smiles = _option_smiles()
+    except Exception:
+        logger.exception("Option smiles failed")
+        smiles = []
 
     columns = {}
     for contract in contracts:
@@ -2492,6 +2632,7 @@ def _breakeven_by_contract(portfolio, market):
             move, be_vol = f"{gt['move']:.2f}", f"{gt['move'] * math.sqrt(365) / price * 100:.2f}"
         else:
             move = be_vol = "--"
+        atm_iv = _atm_iv(contract, price, smiles)
         if abs(gt["gamma"]) <= 1e-9:
             side = "--"
         else:
@@ -2504,7 +2645,7 @@ def _breakeven_by_contract(portfolio, market):
             "Gamma/theta breakeven (¢/day)": move,
             "Breakeven vol (%)": be_vol,
             "Current Vol, avg (%)": f"{avg_vol * 100:.2f}" if avg_vol is not None else "--",
-            "ATM IV (%)": "--",
+            "ATM IV (%)": f"{atm_iv * 100:.2f}" if atm_iv is not None else "--",
         }
 
     return pd.DataFrame(columns)
@@ -3400,8 +3541,9 @@ with tabs[8]:
             st.caption(
                 "Each contract's own gamma/theta breakeven. Breakeven vol is that daily move annualised "
                 "(move × √365 / price): the vol the market has to realise for gamma to pay for theta. "
-                "Compare it with your options' average Current Vol. ATM IV fills in once a market "
-                "option-vol feed is connected."
+                "Compare it with your options' average Current Vol and the market ATM IV (from LSEG "
+                "option prices, nearest expiry, at the current futures price; -- when there is no feed "
+                "for that contract)."
             )
 
 with tabs[9]:

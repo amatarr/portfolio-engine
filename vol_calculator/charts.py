@@ -349,3 +349,49 @@ def stress_chart(table, greek, axis_label, unit):
         ], "Level"),
     ]
     return alt.layer(*layers).properties(height=220)
+
+
+def smile_chart(points, live_price, atm_iv, snapshot_price, contract):
+    """
+    Implied vol by strike for one option expiry (points from
+    option_chain.smile), the live futures price as a dashed line and the
+    ATM IV read there as a ringed dot. Vols in %.
+    """
+
+    data = pd.DataFrame(
+        {
+            "Strike": [p["strike"] for p in points],
+            "IV": [p["iv"] * 100 for p in points],
+            "From": [p["side"] for p in points],
+        }
+    )
+    x = alt.X("Strike:Q", title=f"Strike (¢/bu) · {contract} futures", scale=alt.Scale(zero=False, nice=False))
+    y = alt.Y("IV:Q", title="Implied vol (%)", scale=alt.Scale(zero=False))
+    tooltip = [
+        alt.Tooltip("Strike:Q", format=",.0f"),
+        alt.Tooltip("IV:Q", title="IV (%)", format=".2f"),
+        alt.Tooltip("From:N", title="From"),
+    ]
+    layers = [
+        alt.Chart(data).mark_line(color=CURVE_COLORS[0], strokeWidth=2).encode(x=x, y=y),
+        alt.Chart(data).mark_circle(color=CURVE_COLORS[0], size=36).encode(x=x, y=y, tooltip=tooltip),
+    ]
+    if live_price is not None:
+        layers.append(
+            alt.Chart(pd.DataFrame({"Strike": [live_price]}))
+            .mark_rule(color=GRAY, strokeDash=[3, 3])
+            .encode(x="Strike:Q", tooltip=[alt.Tooltip("Strike:Q", title="Live futures", format=",.2f")])
+        )
+    if live_price is not None and atm_iv is not None:
+        atm = pd.DataFrame({"Strike": [live_price], "IV": [atm_iv * 100], "From": ["ATM at live futures"]})
+        layers.append(
+            alt.Chart(atm).mark_point(color=RED, size=140, strokeWidth=2.5, filled=False)
+            .encode(x=x, y=y, tooltip=tooltip)
+        )
+    if snapshot_price is not None:
+        layers.append(
+            alt.Chart(pd.DataFrame({"Strike": [snapshot_price]}))
+            .mark_rule(color=EXPIRY_COLOR, opacity=0.35)
+            .encode(x="Strike:Q", tooltip=[alt.Tooltip("Strike:Q", title="Futures at snapshot", format=",.2f")])
+        )
+    return alt.layer(*layers).properties(height=260)

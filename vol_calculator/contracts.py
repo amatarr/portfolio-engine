@@ -83,8 +83,8 @@ def _option_expiry_for_named_month(year, month):
     directly against a real CME-sourced expiry table (12 points, Corn,
     spanning Nov 2026 - Dec 2028) -- matches exactly for near-term
     months; can drift by up to a few calendar days for months further
-    out, since this doesn't know CME's actual holiday calendar (only
-    weekends), unlike the exchange's own published dates.
+    out, since it only knows the holidays that can close a Friday (see
+    _cbot_friday_holidays), unlike the exchange's own published dates.
     """
 
     prior_month = month - 1 or 12
@@ -99,7 +99,45 @@ def _option_expiry_for_named_month(year, month):
     while _count_business_days_between(d, anchor) < 2:
         d -= timedelta(days=7)
 
+    # A Friday the exchange is closed (Christmas, New Year's Day, Good
+    # Friday, ...) moves the expiry to the business day before -- e.g. the
+    # Jan 2027 serial expires Thu 2026-12-24, not on Christmas.
+    holidays = _cbot_friday_holidays(d.year)
+    while d in holidays or d.weekday() >= 5:
+        d -= timedelta(days=1)
+
     return d
+
+
+def _easter(year):
+    """Gregorian Easter Sunday (anonymous Gregorian algorithm)."""
+
+    a, b, c = year % 19, year // 100, year % 100
+    d, e = b // 4, b % 4
+    f = (b + 8) // 25
+    g = (b - f + 1) // 3
+    h = (19 * a + b - d - g + 15) % 30
+    i, k = c // 4, c % 4
+    l = (32 + 2 * e + 2 * i - h - k) % 7
+    m = (a + 11 * h + 22 * l) // 451
+    month = (h + l - 7 * m + 114) // 31
+    day = (h + l - 7 * m + 114) % 31 + 1
+    return date(year, month, day)
+
+
+def _cbot_friday_holidays(year):
+    """
+    CBOT full-day closures that can land on an option-expiry Friday: Good
+    Friday, plus the fixed-date holidays on the Friday they are observed
+    (the day itself, or the Friday before when it falls on a Saturday).
+    """
+
+    days = {_easter(year) - timedelta(days=2), date(year, 1, 1)}
+    # New Year's Day on a Saturday is not moved to Dec 31 (CME stays open).
+    for month, day in [(6, 19), (7, 4), (12, 25)]:
+        d = date(year, month, day)
+        days.add(d - timedelta(days=1) if d.weekday() == 5 else d)
+    return days
 
 
 def _count_business_days_between(a, b):
