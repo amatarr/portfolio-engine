@@ -900,6 +900,26 @@ def _switch_user():
         _set_book_source()  # that user's autosave: which saved book it was isn't recorded
 
 
+_TEAM_USERS = ["Anthony", "Brad", "Marc"]
+_OTHER_USER = "Other..."
+
+
+def _on_user_choice():
+    """User picked from the list: switch straight away (Other waits for a typed name)."""
+
+    choice = st.session_state.app_user_choice
+    name = st.session_state.get("app_user_other", "").strip() if choice == _OTHER_USER else choice
+    if choice == _OTHER_USER and not name:
+        return
+    st.session_state.app_user = name
+    _switch_user()
+
+
+def _on_user_other():
+    st.session_state.app_user = st.session_state.app_user_other.strip()
+    _switch_user()
+
+
 def _store_exists(user, name):
     rows = _store_table().select("name").eq("user_name", user).eq("name", name).limit(1).execute().data
     return bool(rows)
@@ -1987,13 +2007,25 @@ if "market" not in st.session_state:
 
 st.title("Vol Calculator")
 
-_user_col, _user_note_col = st.columns([1, 4], vertical_alignment="bottom")
-_user_col.text_input(
-    "User", key="app_user", placeholder="Your name", on_change=_switch_user,
+if "app_user_choice" not in st.session_state:
+    _start_user = _current_user()
+    st.session_state.app_user_choice = (
+        _start_user if _start_user in _TEAM_USERS else (_OTHER_USER if _start_user else "")
+    )
+    st.session_state.app_user_other = "" if _start_user in _TEAM_USERS else _start_user
+
+_user_col, _user_other_col, _user_note_col = st.columns([1, 1, 3], vertical_alignment="bottom")
+_user_col.selectbox(
+    "User", ["", *_TEAM_USERS, _OTHER_USER], key="app_user_choice", on_change=_on_user_choice,
+    format_func=lambda u: u or "Choose...",
     help="Your portfolio is saved online under this name, so each user keeps their own book.",
 )
+if st.session_state.app_user_choice == _OTHER_USER:
+    _user_other_col.text_input(
+        "Name", key="app_user_other", placeholder="Type a name", on_change=_on_user_other,
+    )
 if not _current_user():
-    _user_note_col.caption("Enter your name to keep your own portfolio (saved online).")
+    _user_note_col.caption("Choose your name to keep your own portfolio (saved online).")
 elif not _store_available():
     _user_note_col.caption("Online saving unavailable -- this book is saved on this machine only.")
 

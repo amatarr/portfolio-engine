@@ -44,7 +44,7 @@ scope.
 
 ## Users and saved portfolios
 
-Type your name in **User** at the top of the app (it is kept in the URL as `?user=...`). Each user's
+Pick your name in **User** at the top of the app (Anthony, Brad or Marc; **Other...** opens a box to type any other name). It is kept in the URL as `?user=...`. Each user's
 portfolio is then autosaved online in Supabase under that name, so users no longer share one book and
 it survives redeploys. **Manage Portfolio > Saved portfolios** saves named copies, lists them (yours,
 or everyone's), and loads or deletes them. Without a user name, or if Supabase is unreachable, the app

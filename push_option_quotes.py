@@ -259,7 +259,7 @@ def main():
         client = create_client(secrets["supabase_url"], secrets["supabase_service_key"])
 
     print(f"Pushing LSEG option prices every {PUSH_INTERVAL_SECONDS}s. Ctrl+C to stop.")
-    table_ok = True
+    hinted = False
     while True:
         try:
             book = find_workbook()
@@ -270,16 +270,18 @@ def main():
                 rows = sync_and_read(book, now, args.by, print)
                 with open(SNAPSHOT_PATH, "w", encoding="utf-8") as f:
                     json.dump({"updated_at": now, "rows": rows}, f)
-                if client is not None and rows and table_ok:
+                if client is not None and rows:
                     try:
                         client.table(TABLE_NAME).upsert(rows, on_conflict="code").execute()
                         print(f"Pushed {len(rows)} option quote(s)")
+                        hinted = False
                     except Exception as e:
-                        if "OptionQuotes" not in str(e) and "relation" not in str(e):
-                            raise
-                        table_ok = False
-                        print("No OptionQuotes table in Supabase yet -- run supabase_option_quotes.sql in the "
-                              "SQL Editor, then restart. Writing the local snapshot only meanwhile.")
+                        # Keep trying every cycle (a network blip must not stop the feed for good).
+                        print(f"Push failed, will retry next interval: {type(e).__name__}: {e}")
+                        if not hinted and ("OptionQuotes" in str(e) or "relation" in str(e)):
+                            hinted = True
+                            print("If the OptionQuotes table doesn't exist yet, run supabase_option_quotes.sql "
+                                  "in the Supabase SQL Editor. The local snapshot keeps updating meanwhile.")
                 else:
                     print(f"Read {len(rows)} option quote(s) (snapshot {SNAPSHOT_PATH})")
         except Exception as e:
