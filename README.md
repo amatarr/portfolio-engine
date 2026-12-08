@@ -101,6 +101,8 @@ ATM cell, a strike next to a blank cell or past the 5-delta ends, and empty mont
 smile** under the quotes box plots the table as it is, delta on the x axis (5P … ATM … 5C) and one line
 per chosen option month, with blank cells left as gaps, and lists the numbers underneath. Option
 expiries skip CBOT holidays that fall on a Friday (e.g. the Jan 2027 serial expires Thu 24 Dec).
+If Streamlit retains an older imported charts module after an update, the app reloads it when the
+vol-smile chart function is missing; if it is still unavailable, startup reports the module path.
 
 ## Portfolio screen
 

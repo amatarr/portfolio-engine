@@ -1,4 +1,5 @@
 import copy
+import importlib
 import io
 import logging
 import math
@@ -63,6 +64,11 @@ from vol_calculator import (
     is_expired_contract,
 )
 from vol_calculator import charts, vol_surface
+
+if not hasattr(charts, "delta_smile_chart"):
+    charts = importlib.reload(charts)
+    if not hasattr(charts, "delta_smile_chart"):
+        raise ImportError(f"{charts.__file__} does not define delta_smile_chart")
 
 logger = logging.getLogger(__name__)
 
