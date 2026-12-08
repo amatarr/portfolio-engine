@@ -1,7 +1,13 @@
 """
-Reads live CQGXL quotes off Live_Quotes.xls (via xlwings/COM) and pushes
-them to Supabase, so the deployed Streamlit app -- which can't see this
-machine's Excel -- can read live-ish prices instead.
+Reads live CQGXL quotes off NEW_Live_Quotes_prototype.xls (via
+xlwings/COM) and pushes them to Supabase, so the deployed Streamlit app --
+which can't see this machine's Excel -- can read live-ish prices instead.
+The same sheet's corn and soybean IV-by-delta tables (Brad's LSEG vol
+surface, see vol_calculator/vol_surface.py) go to the VolSurface table.
+
+Two people can run this at once: a row Brad pushed in the last
+FRESH_SECONDS is left alone by anyone else, so his prices win while he is
+live and the others take over when he stops.
 
 The watchlist keeps itself current: once a day (and at start-up) the
 next CONTRACTS_PER_COMMODITY contracts still trading are written into
@@ -16,11 +22,14 @@ Needs supabase_url and supabase_service_key in .streamlit/secrets.toml.
     py push_quotes_supabase.py                         # push every 5 s
     py push_quotes_supabase.py --dry-run --once        # roll + read, no Supabase
     py push_quotes_supabase.py --dry-run --once --today 2026-12-15
+
+The VolSurface table is created once by supabase_vol_surface.sql.
 """
 
 import argparse
 import datetime
 import os
+import json
 import time
 import tomllib
 
@@ -28,10 +37,18 @@ import xlwings as xw
 
 from vol_calculator.contracts import active_contracts
 from vol_calculator.cqg_quotes import _convert_cqg_symbol, to_cqg_symbol
+from vol_calculator.vol_surface import parse_option_month, read_tables
 
-WORKBOOK_PATH = "Live_Quotes.xls"
+WORKBOOK_PATH = "NEW_Live_Quotes_prototype.xls"
 SHEET_NAME = "Quotes"
 TABLE_NAME = "Quotes"
+SURFACE_TABLE = "VolSurface"
+SURFACE_SNAPSHOT_PATH = "_vol_surface_snapshot.json"
+
+# Whose rows win when more than one machine pushes: a row one of these
+# names pushed less than FRESH_SECONDS ago is not overwritten by anyone else.
+PRIORITY_SOURCES = ("Brad",)
+FRESH_SECONDS = 30
 PUSH_INTERVAL_SECONDS = 5
 CONTRACTS_PER_COMMODITY = 6
 XLS_FILE_FORMAT = 56  # Excel 97-2003 workbook
@@ -161,6 +178,84 @@ def read_pushed_by(wb):
     return name[:40] or None
 
 
+def read_vol_surface(wb):
+    """
+    The IV-by-delta rows on the Quotes sheet -- [{"option_month",
+    "commodity", "ivs": {node: iv}}] -- an empty month with ivs {}.
+    """
+
+    grid = wb.sheets[SHEET_NAME].used_range.options(ndim=2).value
+    rows = []
+    for row in read_tables(grid):
+        commodity, _, _ = parse_option_month(row["option_month"])
+        rows.append({"option_month": row["option_month"], "commodity": commodity, "ivs": row["ivs"]})
+    return rows
+
+
+def write_surface_snapshot(rows, pushed_by, now):
+    """Local copy of the last surface read, for the app run on this machine."""
+
+    payload = {
+        "updated_at": now,
+        "rows": [dict(row, updated_at=now, source=pushed_by) for row in rows],
+    }
+    tmp = SURFACE_SNAPSHOT_PATH + ".tmp"
+    with open(tmp, "w", encoding="utf-8") as f:
+        json.dump(payload, f)
+    os.replace(tmp, SURFACE_SNAPSHOT_PATH)
+
+
+def _held_by_priority(client, table, key, pushed_by):
+    """Keys of the rows a priority pusher (not us) refreshed in the last FRESH_SECONDS."""
+
+    if pushed_by in PRIORITY_SOURCES:
+        return set()
+    try:
+        rows = client.table(table).select(f"{key},source,updated_at").execute().data
+    except Exception:
+        return set()
+    now = datetime.datetime.now(datetime.timezone.utc)
+    held = set()
+    for row in rows:
+        if row.get("source") not in PRIORITY_SOURCES:
+            continue
+        try:
+            age = (now - datetime.datetime.fromisoformat(row["updated_at"])).total_seconds()
+        except (TypeError, ValueError):
+            continue
+        if age < FRESH_SECONDS:
+            held.add(row[key])
+    return held
+
+
+_surface_table = True  # False once Supabase says there is no VolSurface table
+
+
+def push_surface(client, rows, pushed_by, now):
+    """Upserts the surface rows not held by a priority pusher; returns how many went out."""
+
+    global _surface_table
+
+    if not rows or not _surface_table:
+        return 0
+    held = _held_by_priority(client, SURFACE_TABLE, "option_month", pushed_by)
+    out = [dict(row, updated_at=now, source=pushed_by) for row in rows if row["option_month"] not in held]
+    if not out:
+        return 0
+    try:
+        client.table(SURFACE_TABLE).upsert(out, on_conflict="option_month").execute()
+    except Exception as e:
+        if SURFACE_TABLE not in str(e):
+            raise
+        _surface_table = False
+        print(
+            f"No {SURFACE_TABLE} table in Supabase yet, so the IV surface is not pushed (prices still are). "
+            "Run supabase_vol_surface.sql in the Supabase SQL Editor, then restart this window."
+        )
+        return 0
+    return len(out)
+
+
 _source_column = True  # False once Supabase says the Quotes table has no source column
 
 
@@ -173,10 +268,14 @@ def push_once(client, quotes, pushed_by=None):
 
     now = datetime.datetime.now(datetime.timezone.utc).isoformat()
 
+    held = _held_by_priority(client, TABLE_NAME, "contract", pushed_by)
     rows = [
         {"contract": q["contract"], "price": q["price"], "updated_at": now}
         for q in quotes
+        if q["contract"] not in held
     ]
+    if not rows:
+        return 0
     if _source_column:
         for row in rows:
             row["source"] = pushed_by
@@ -200,7 +299,7 @@ def push_once(client, quotes, pushed_by=None):
             row.pop("source")
         client.table(TABLE_NAME).upsert(rows, on_conflict="contract").execute()
 
-    return len(quotes)
+    return len(rows)
 
 
 def main():
@@ -232,6 +331,15 @@ def main():
 
             quotes = read_live_quotes(wb)
             pushed_by = read_pushed_by(wb)
+            try:
+                surface = read_vol_surface(wb)
+            except Exception as e:
+                # Prices still go out when the IV tables can't be read.
+                print(f"IV tables not read this cycle: {type(e).__name__}: {e}")
+                surface = []
+            now = datetime.datetime.now(datetime.timezone.utc).isoformat()
+            write_surface_snapshot(surface, pushed_by, now)
+            filled = sum(1 for row in surface if row["ivs"])
             if not quotes:
                 print(
                     f"No prices on {WORKBOOK_PATH} yet (cells show #N/A?) -- with more than one Excel "
@@ -240,10 +348,23 @@ def main():
             if client is None:
                 for q in quotes:
                     print(f"  {q['commodity']:<10} {q['contract']}  {q['price']}")
-                print(f"Read {len(quotes)} quote(s), pushed by {pushed_by or '(blank)'} (dry run, nothing pushed)")
+                for row in surface:
+                    atm = row["ivs"].get("ATM")
+                    print(f"  {row['option_month']:<10} {len(row['ivs']):>2} node(s)  ATM {atm * 100:.2f}%" if atm
+                          else f"  {row['option_month']:<10} {len(row['ivs']):>2} node(s)")
+                print(
+                    f"Read {len(quotes)} quote(s) and {filled}/{len(surface)} IV month(s), pushed by "
+                    f"{pushed_by or '(blank)'} (dry run, nothing pushed)"
+                )
             else:
                 n = push_once(client, quotes, pushed_by)
-                print(f"Pushed {n} quote(s) as {pushed_by or '(no name)'}" if _source_column else f"Pushed {n} quote(s)")
+                m = push_surface(client, surface, pushed_by, now)
+                held = len(quotes) - n
+                print(
+                    (f"Pushed {n} quote(s) as {pushed_by or '(no name)'}" if _source_column else f"Pushed {n} quote(s)")
+                    + (f", {m} IV month(s)" if _surface_table else "")
+                    + (f" -- {held} left to {'/'.join(PRIORITY_SOURCES)} (pushing live)" if held else "")
+                )
         except Exception as e:
             # Keep the loop alive through transient COM/network errors --
             # one bad cycle shouldn't stop future ones from refreshing.

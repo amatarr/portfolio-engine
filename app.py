@@ -62,7 +62,7 @@ from vol_calculator import (
     last_trading_date,
     is_expired_contract,
 )
-from vol_calculator import charts, option_chain
+from vol_calculator import charts, vol_surface
 
 logger = logging.getLogger(__name__)
 
@@ -200,83 +200,96 @@ def _load_live_quotes(include_expired=False):
     return [q for q in quotes if not is_expired_contract(q["contract"])]
 
 
-_OPTION_QUOTES_TABLE = "OptionQuotes"
-_OPTION_SNAPSHOT_PATH = "_option_quotes_snapshot.json"
-# Rows the pusher stopped refreshing (strikes it no longer streams) are
-# dropped when they are this much older than their chain's newest row.
-_OPTION_ROW_MAX_LAG = timedelta(minutes=5)
+_VOL_SURFACE_TABLE = "VolSurface"
+_VOL_SURFACE_SNAPSHOT_PATH = "_vol_surface_snapshot.json"
 
 
 @st.cache_data(ttl=30)
-def _fetch_option_quotes(url, anon_key):
+def _fetch_vol_surface(url, anon_key):
 
     from supabase import create_client
 
-    resp = create_client(url, anon_key).table(_OPTION_QUOTES_TABLE).select("*").execute()
+    resp = create_client(url, anon_key).table(_VOL_SURFACE_TABLE).select("*").execute()
     return resp.data
 
 
 @st.cache_data(ttl=30)
-def _read_option_snapshot():
+def _read_vol_surface_snapshot():
     import json
 
-    with open(_OPTION_SNAPSHOT_PATH, encoding="utf-8") as f:
+    with open(_VOL_SURFACE_SNAPSHOT_PATH, encoding="utf-8") as f:
         return json.load(f).get("rows", [])
 
 
-def _load_option_quotes():
+def _vol_surfaces():
     """
-    LSEG option prices pushed by push_option_quotes.py: the Supabase
-    OptionQuotes table, else (locally) the pusher's snapshot file, else
-    nothing. Each chain keeps only the rows of the pusher's latest cycle.
+    Market IV by delta per option month (the IV tables on the Live Quotes
+    workbook, pushed by push_quotes_supabase.py): the Supabase VolSurface
+    table, else (locally) the pusher's snapshot file, else nothing.
+    Nearest expiry first; see vol_calculator/vol_surface.py.
     """
 
     rows = []
     url, key = st.secrets.get("supabase_url"), st.secrets.get("supabase_anon_key")
     if url and key:
         try:
-            rows = _fetch_option_quotes(url, key)
+            rows = _fetch_vol_surface(url, key)
         except Exception:
             rows = []
     if not rows:
         try:
-            rows = _read_option_snapshot()
+            rows = _read_vol_surface_snapshot()
         except (OSError, ValueError):
             rows = []
-
-    def stamp(row):
-        try:
-            return datetime.fromisoformat(str(row.get("updated_at")))
-        except ValueError:
-            return None
-
-    newest = {}
-    for row in rows:
-        ts = stamp(row)
-        if ts and (row["chain"] not in newest or ts > newest[row["chain"]]):
-            newest[row["chain"]] = ts
-    return [r for r in rows if stamp(r) and newest[r["chain"]] - stamp(r) <= _OPTION_ROW_MAX_LAG]
-
-
-@st.cache_data(ttl=60 * 60, show_spinner=False)
-def _solve_smiles(rows, rate, today):
-    return option_chain.build_smiles(rows, rate, today)
-
-
-def _option_smiles():
-    """Implied-vol smiles from the LSEG option feed (nearest expiry first per commodity)."""
-
-    rows = _load_option_quotes()
-    if not rows:
+    try:
+        return vol_surface.build_surfaces(rows, date.today())
+    except Exception:
+        logger.exception("Vol surface failed")
         return []
-    return _solve_smiles(rows, float(st.session_state.market.interest_rate), date.today())
 
 
-def _atm_iv(contract, price, smiles=None):
-    """Market ATM IV (decimal) for a futures contract at the given live price, or None."""
+def _atm_iv(contract, surfaces=None):
+    """Market ATM IV (decimal) of the contract's nearest option month, or None."""
 
-    iv, _ = option_chain.atm_iv_for(_option_smiles() if smiles is None else smiles, contract, price)
-    return iv
+    return vol_surface.atm_iv_for(_vol_surfaces() if surfaces is None else surfaces, contract)
+
+
+def _atm_gamma_theta_breakeven(contract, market, surfaces):
+    """
+    The market's gamma/theta breakeven (¢/day) for a contract: an
+    at-the-money straddle on its nearest option month, priced at the ATM IV
+    with our own pricer, through the same sqrt(2|Theta|/|Gamma|) as the
+    book's. None without an ATM IV.
+    """
+
+    surface = next(iter(vol_surface.surfaces_for(surfaces, contract)), None)
+    if surface is None or surface["atm"] is None:
+        return None
+    price = market.price_for(contract)
+    straddle = Portfolio()
+    for kind in ("call", "put"):
+        straddle.add(AmericanOption(1, price, surface["days"], kind, surface["atm"], contract=contract))
+    return gamma_theta_breakeven(straddle, market, contract)["move"]
+
+
+def _market_vol_at_strikes(legs, price, surfaces):
+    """
+    Market IV at each leg's own strike (its option month on the delta
+    table, read at the current futures price), weighted by |quantity| like
+    Current Vol, avg. None when any leg's strike has no market vol (no
+    month, past the 5-delta ends or next to a blank cell): an average of
+    only some legs would not be the book's.
+    """
+
+    total = weight = 0.0
+    for leg in legs:
+        surface = vol_surface.surface_for_leg(surfaces, leg.contract, leg.expiry_date, leg.expiry_days)
+        iv = vol_surface.iv_at_strike(surface, price, leg.strike)
+        if iv is None:
+            return None
+        total += abs(leg.quantity) * iv
+        weight += abs(leg.quantity)
+    return total / weight if weight else None
 
 
 def _require_password():
@@ -1419,11 +1432,7 @@ def _render_quotes_box():
             st.caption(f"**{label}**")
 
         comm_cols = st.columns(len(contracts_by_commodity), gap="small")
-        try:
-            smiles = _option_smiles()
-        except Exception:
-            logger.exception("Option smiles failed")
-            smiles = []
+        surfaces = _vol_surfaces()
 
         def _price_for(code):
             # This box always shows the live feed, regardless of whether
@@ -1444,12 +1453,12 @@ def _render_quotes_box():
 
                 # One compact editable table per commodity. Keep it within
                 # its column and size it to show every contract row without
-                # an internal scrollbar. ATM IV: the contract's nearest option
-                # expiry's smile (LSEG feed) read at the live price, in %.
+                # an internal scrollbar. ATM IV: the ATM column of the
+                # contract's nearest option month on the IV table, in %.
                 prices = [float(_price_for(code)) for code in codes]
                 atm_ivs = []
-                for code, price in zip(codes, prices):
-                    iv = _atm_iv(code, price, smiles)
+                for code in codes:
+                    iv = _atm_iv(code, surfaces)
                     atm_ivs.append(round(iv * 100, 2) if iv is not None else None)
                 quotes_df = pd.DataFrame({"Contract": codes, "Price": prices, "ATM IV": atm_ivs})
 
@@ -1495,46 +1504,50 @@ def _render_quotes_box():
 
 
 def _render_vol_smile():
-    """Small chart of the market smile (LSEG option prices) for one expiry at a time."""
+    """The market IV table (by delta) as a chart, a few option months at a time, and as numbers."""
 
-    with st.expander("Vol smile (market implied vol by strike)", expanded=False):
-        try:
-            smiles = [s for s in _option_smiles() if s["points"]]
-        except Exception:
-            logger.exception("Option smiles failed")
-            smiles = []
-        if not smiles:
+    with st.expander("Vol smile (market implied vol by delta)", expanded=False):
+        surfaces = _vol_surfaces()
+        if not surfaces:
             st.caption(
-                "No option prices yet. Run push_option_quotes.py with Option Feed Prototype.xlsx open "
-                "in an Excel where the LSEG tab is signed in."
+                "No market IV yet. Run Start Live Quotes with NEW_Live_Quotes_prototype.xls open, and "
+                "Corn_Vol / Soybean_Vol open so its IV tables fill (market hours only)."
             )
             return
 
-        labels = {
-            f"{s['commodity']} {s['option_month']} options on {s['underlying']} "
-            f"(exp {s['expiry']:%d %b}, {s['days']}d)": s
-            for s in smiles
-        }
-        choice = st.selectbox("Expiry", list(labels), key="vol_smile_choice", label_visibility="collapsed")
-        s = labels[choice]
-        live = st.session_state.get("live_quote_prices", {}).get(
-            s["underlying"], st.session_state.market.futures_prices.get(s["underlying"])
+        labels = {f"{s['label']} ({s['underlying']}, exp {s['expiry']:%d %b %Y})": s for s in surfaces}
+        # Nearest month to start; a month that expired or left the table since it was picked drops out.
+        kept = [c for c in st.session_state.get("vol_smile_months") or [] if c in labels]
+        if kept != st.session_state.get("vol_smile_months") or not kept:
+            st.session_state["vol_smile_months"] = kept or list(labels)[:1]
+        chosen = st.multiselect(
+            "Option months", list(labels), key="vol_smile_months",
+            label_visibility="collapsed", placeholder="Choose option months",
         )
-        atm = option_chain.iv_at(s["points"], live) if live is not None else None
-        st.altair_chart(
-            charts.smile_chart(s["points"], live, atm, s["implied_forward"] or s["futures_price"], s["underlying"]),
+        picked = [labels[c] for c in chosen]
+        if not picked:
+            st.caption("Choose one or more option months.")
+            return
+
+        st.altair_chart(charts.delta_smile_chart(picked, vol_surface.NODES), width="stretch")
+        nodes = [n for n, _ in vol_surface.NODES]
+        st.dataframe(
+            pd.DataFrame(
+                {n: [f"{s['ivs'][n] * 100:.2f}" if n in s["ivs"] else "--" for s in picked] for n in nodes},
+                index=[s["label"] for s in picked],
+            ),
             width="stretch",
         )
+        newest = max(picked, key=lambda s: str(s["updated_at"] or ""))
         try:
-            updated = _format_last_updated(datetime.fromisoformat(s["updated_at"]))
-        except ValueError:
-            updated = s["updated_at"]
-        atm_text = f"**ATM IV {atm * 100:.2f}%** at live {live:,.2f}" if atm is not None else "ATM IV --"
+            updated = _format_last_updated(datetime.fromisoformat(newest["updated_at"]))
+        except (TypeError, ValueError):
+            updated = newest["updated_at"] or "--"
+        pushed_by = f" by {newest['source']}" if newest.get("source") else ""
         st.caption(
-            f"{atm_text} · solved with our American pricer from LSEG mid prices against the futures "
-            f"price the options imply ({(s['implied_forward'] or s['futures_price']):,.2f}, grey line; LSEG "
-            f"futures {s['futures_price']:,.2f}) · OTM side of each strike, call and put averaged near the "
-            f"money · prices updated {updated}"
+            f"IV (%) at each delta, straight from the IV table (LSEG mid IVs on the Live Quotes "
+            f"workbook), pushed{pushed_by} {updated}. Blank cells stay blank (--, a gap in the line). "
+            f"Only reliable while the market is open."
         )
 
 
@@ -2631,26 +2644,35 @@ def _render_breakevens(portfolio, market, contract, days, range_cents):
         st.caption("Other crossings: " + ", ".join(charts.breakeven_label(base_price, r) for r in others))
 
 
-def _breakeven_by_contract(portfolio, market):
+_VERDICT_STYLE = {
+    "Good": "background-color: rgba(46, 160, 67, 0.22); color: #1a7f37; font-weight: 600;",
+    "Bad": "background-color: rgba(218, 54, 51, 0.18); color: #b42318; font-weight: 600;",
+}
+_SELECTED_STYLE = "background-color: rgba(31, 78, 121, 0.10);"
+
+
+def _breakeven_by_contract(portfolio, market, selected=None):
     """
-    One column per contract in the book (commodity order), with the
-    contract's own gamma/theta breakeven as a daily move and as the
-    annualised vol that move implies (move * sqrt(365) / price), next to
-    its options' average Current Vol and the market ATM IV (LSEG option
-    feed, nearest expiry, read at the contract's current price).
+    One column per contract in the book (the selected one first, then
+    commodity order): its own gamma/theta breakeven as a daily move, the
+    ATM one (an at-the-money straddle at the market ATM IV, same pricer and
+    formula) and the verdict -- long gamma is good when your breakeven is
+    smaller than the ATM one, short gamma when it is bigger -- then the annualised
+    breakeven vol, the market ATM IV, the market IV at the book's own
+    strikes and the options' average Current Vol. Returns a Styler.
     """
 
     commodity_order = {commodity: index for index, commodity in enumerate(COMMODITIES)}
     contracts = sorted(
         _contracts_in_portfolio(portfolio),
-        key=lambda c: (commodity_order.get(_commodity_from_contract(c), len(commodity_order)), c),
+        key=lambda c: (
+            c != selected, commodity_order.get(_commodity_from_contract(c), len(commodity_order)), c,
+        ),
     )
+    surfaces = _vol_surfaces()
 
-    try:
-        smiles = _option_smiles()
-    except Exception:
-        logger.exception("Option smiles failed")
-        smiles = []
+    def pct(value):
+        return f"{value * 100:.2f}" if value is not None else "--"
 
     columns = {}
     for contract in contracts:
@@ -2659,28 +2681,42 @@ def _breakeven_by_contract(portfolio, market):
         legs = [leg for leg in _option_legs(portfolio) if leg.contract == contract]
         weight = sum(abs(leg.quantity) for leg in legs)
         avg_vol = sum(abs(leg.quantity) * leg.volatility for leg in legs) / weight if weight else None
+        atm_iv = _atm_iv(contract, surfaces)
+        market_move = _atm_gamma_theta_breakeven(contract, market, surfaces)
 
-        if gt["move"] is not None:
-            move, be_vol = f"{gt['move']:.2f}", f"{gt['move'] * math.sqrt(365) / price * 100:.2f}"
-        else:
-            move = be_vol = "--"
-        atm_iv = _atm_iv(contract, price, smiles)
         if abs(gt["gamma"]) <= 1e-9:
             side = "--"
         else:
             side = "Long" if gt["gamma"] > 0 else "Short"
+        verdict = "--"
+        if gt["move"] is not None and market_move is not None and side != "--":
+            cheaper = gt["move"] < market_move
+            verdict = "Good" if cheaper == (side == "Long") else "Bad"
 
         columns[contract] = {
             "Commodity": _commodity_from_contract(contract),
             "Futures price (¢/bu)": f"{price:,.2f}",
             "Gamma": side,
-            "Gamma/theta breakeven (¢/day)": move,
-            "Breakeven vol (%)": be_vol,
-            "Current Vol, avg (%)": f"{avg_vol * 100:.2f}" if avg_vol is not None else "--",
-            "ATM IV (%)": f"{atm_iv * 100:.2f}" if atm_iv is not None else "--",
+            "Gamma/theta breakeven (¢/day)": f"{gt['move']:.2f}" if gt["move"] is not None else "--",
+            "ATM gamma/theta breakeven (¢/day)": f"{market_move:.2f}" if market_move is not None else "--",
+            "Verdict": verdict,
+            "Breakeven vol (%)": pct(gt["move"] * math.sqrt(365) / price) if gt["move"] is not None else "--",
+            "ATM IV (%)": pct(atm_iv),
+            "Market vol at your strikes (%)": pct(_market_vol_at_strikes(legs, price, surfaces)),
+            "Current Vol, avg (%)": pct(avg_vol),
         }
 
-    return pd.DataFrame(columns)
+    table = pd.DataFrame(columns)
+
+    def style(frame):
+        css = pd.DataFrame("", index=frame.index, columns=frame.columns)
+        if selected in css.columns:
+            css[selected] = _SELECTED_STYLE
+        if "Verdict" in css.index:
+            css.loc["Verdict"] = [_VERDICT_STYLE.get(v, "") for v in frame.loc["Verdict"]]
+        return css
+
+    return table.style.apply(style, axis=None)
 
 
 _MAX_PAYOFF_STEPS = 8
@@ -3546,7 +3582,7 @@ with tabs[8]:
             "The cards above the chart give the nearest breakeven on each side as a futures price, with the "
             "move from the current price in cents and the quadratic estimate below it. **Breakevens by "
             "contract** lays every contract out side by side: its gamma/theta breakeven, the vol that move "
-            "implies (move × √365 / price), and its options' average Current Vol. Hover over the chart to "
+            "implies (move × √365 / price), the ATM gamma/theta breakeven and a good/bad verdict, the market vols and its options' average Current Vol. Hover over the chart to "
             "read the P&L at any price. P&L is in \\$K using the contract multiplier.",
             formulas=[
                 r"\Delta\,\Delta F + \tfrac{1}{2}\Gamma\,\Delta F^2 + \Theta \cdot \text{days} = 0",
@@ -3557,7 +3593,7 @@ with tabs[8]:
 
         if has_positions:
 
-            be_controls, be_chart = st.columns([1, 4], gap="small")
+            be_controls, be_chart, be_table = st.columns([1, 3, 2], gap="small")
             with be_controls:
                 fs_contract = _contract_selector("fs_breakevens")
                 be_days = int(st.number_input("Days forward", min_value=1, max_value=365, step=1, key="be_days"))
@@ -3567,16 +3603,21 @@ with tabs[8]:
                 with be_chart, st.spinner("Pricing breakevens..."):
                     _render_breakevens(portfolio, market, fs_contract, be_days, be_range)
 
-            st.markdown("**Breakevens by contract**")
-            with st.spinner("Pricing breakevens by contract..."):
-                st.dataframe(_breakeven_by_contract(portfolio, market), width="content")
-            st.caption(
-                "Each contract's own gamma/theta breakeven. Breakeven vol is that daily move annualised "
-                "(move × √365 / price): the vol the market has to realise for gamma to pay for theta. "
-                "Compare it with your options' average Current Vol and the market ATM IV (from LSEG "
-                "option prices, nearest expiry, at the current futures price; -- when there is no feed "
-                "for that contract)."
-            )
+            with be_table:
+                st.markdown("**Breakevens by contract**")
+                with st.spinner("Pricing breakevens by contract..."):
+                    st.dataframe(_breakeven_by_contract(portfolio, market, fs_contract), width="content")
+                st.caption(
+                    "Selected contract first (shaded). **ATM gamma/theta breakeven**: the same "
+                    "√(2·|Θ|/|Γ|) for an at-the-money straddle on the nearest option month at the ATM IV, "
+                    "the daily move the market prices in. **Verdict**: long gamma is good when your "
+                    "breakeven is smaller than the ATM one, short gamma when it is bigger. Breakeven vol = "
+                    "move × √365 / price. **ATM IV** is the ATM column of the contract's nearest option "
+                    "month; **Market vol at your strikes** reads the IV table at each option's own strike "
+                    "(its delta, between the two table points around it), weighted like Current Vol. -- "
+                    "when the table has no value there: no option month, a blank ATM cell, a blank "
+                    "neighbouring point or a strike past the 5-delta ends. Nothing is filled in."
+                )
 
 with tabs[9]:
     if tab_open[9]:

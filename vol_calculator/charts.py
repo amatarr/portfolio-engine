@@ -351,47 +351,34 @@ def stress_chart(table, greek, axis_label, unit):
     return alt.layer(*layers).properties(height=220)
 
 
-def smile_chart(points, live_price, atm_iv, snapshot_price, contract):
+def delta_smile_chart(surfaces, nodes):
     """
-    Implied vol by strike for one option expiry (points from
-    option_chain.smile), the live futures price as a dashed line and the
-    ATM IV read there as a ringed dot. Vols in %.
+    The IV table as it is: one line per option month, the delta nodes on
+    the x axis in table order (5P ... ATM ... 5C), IV in % on the y axis.
+    A blank cell is a gap -- the line is not drawn across it.
     """
 
-    data = pd.DataFrame(
-        {
-            "Strike": [p["strike"] for p in points],
-            "IV": [p["iv"] * 100 for p in points],
-            "From": [p["side"] for p in points],
-        }
-    )
-    x = alt.X("Strike:Q", title=f"Strike (¢/bu) · {contract} futures", scale=alt.Scale(zero=False, nice=False))
+    order = [n for n, _ in nodes]
+    records = []
+    for s in surfaces:
+        run = 0
+        for node in order:
+            iv = s["ivs"].get(node)
+            if iv is None:
+                run += 1  # next filled node starts a new segment
+                continue
+            records.append({"Month": s["label"], "Delta": node, "IV": iv * 100, "Run": f"{s['label']}-{run}"})
+    data = pd.DataFrame(records, columns=["Month", "Delta", "IV", "Run"])
+
+    x = alt.X("Delta:O", sort=order, title="Delta (puts left, calls right)", scale=alt.Scale(domain=order),
+              axis=alt.Axis(labelAngle=0))
     y = alt.Y("IV:Q", title="Implied vol (%)", scale=alt.Scale(zero=False))
-    tooltip = [
-        alt.Tooltip("Strike:Q", format=",.0f"),
-        alt.Tooltip("IV:Q", title="IV (%)", format=".2f"),
-        alt.Tooltip("From:N", title="From"),
-    ]
-    layers = [
-        alt.Chart(data).mark_line(color=CURVE_COLORS[0], strokeWidth=2).encode(x=x, y=y),
-        alt.Chart(data).mark_circle(color=CURVE_COLORS[0], size=36).encode(x=x, y=y, tooltip=tooltip),
-    ]
-    if live_price is not None:
-        layers.append(
-            alt.Chart(pd.DataFrame({"Strike": [live_price]}))
-            .mark_rule(color=GRAY, strokeDash=[3, 3])
-            .encode(x="Strike:Q", tooltip=[alt.Tooltip("Strike:Q", title="Live futures", format=",.2f")])
-        )
-    if live_price is not None and atm_iv is not None:
-        atm = pd.DataFrame({"Strike": [live_price], "IV": [atm_iv * 100], "From": ["ATM at live futures"]})
-        layers.append(
-            alt.Chart(atm).mark_point(color=RED, size=140, strokeWidth=2.5, filled=False)
-            .encode(x=x, y=y, tooltip=tooltip)
-        )
-    if snapshot_price is not None:
-        layers.append(
-            alt.Chart(pd.DataFrame({"Strike": [snapshot_price]}))
-            .mark_rule(color=EXPIRY_COLOR, opacity=0.35)
-            .encode(x="Strike:Q", tooltip=[alt.Tooltip("Strike:Q", title="Futures at snapshot", format=",.2f")])
-        )
-    return alt.layer(*layers).properties(height=260)
+    color = alt.Color("Month:N", sort=[s["label"] for s in surfaces],
+                      scale=alt.Scale(range=CURVE_COLORS), legend=alt.Legend(title=None, orient="top"))
+    tooltip = [alt.Tooltip("Month:N"), alt.Tooltip("Delta:O"), alt.Tooltip("IV:Q", title="IV (%)", format=".2f")]
+    lines = alt.Chart(data).mark_line(strokeWidth=2).encode(x=x, y=y, color=color, detail="Run:N")
+    points = alt.Chart(data).mark_circle(size=40).encode(x=x, y=y, color=color, tooltip=tooltip)
+    atm = alt.Chart(pd.DataFrame({"Delta": ["ATM"]})).mark_rule(color=GRAY, strokeDash=[3, 3]).encode(
+        x=alt.X("Delta:O", sort=order, scale=alt.Scale(domain=order))
+    )
+    return alt.layer(atm, lines, points).properties(height=280)

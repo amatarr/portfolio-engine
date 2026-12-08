@@ -65,7 +65,7 @@ uses the existing `supabase_url` / `supabase_anon_key` secrets.
 ## Live quotes
 
 `Start Live Quotes.bat` runs `push_quotes_supabase.py` on the machine with Excel and CQGXL. It reads
-the CQGXL prices on `Live_Quotes.xls` (sheet Quotes, named blocks `Watchlist_Corn`,
+the CQGXL prices on `NEW_Live_Quotes_prototype.xls` (sheet Quotes, named blocks `Watchlist_Corn`,
 `Watchlist_Soybean`, `Watchlist_Wheat`) every 5 seconds and pushes them to the Supabase `Quotes`
 table, which the app reads. The watchlist maintains itself: at start-up and each new day the pusher
 writes the next 6 listed contracts per commodity that are still trading (a contract stays until its
@@ -74,34 +74,33 @@ added. The workbook is created if it is missing; the pusher needs `xlwings` inst
 The name typed next to **Pushed by** (cell E1 of the Quotes sheet) is sent with every price and shown
 on the site as **Live Quotes (name)**, using the name on the newest prices. It needs a one-time
 `alter table "Quotes" add column if not exists source text;` in the Supabase SQL Editor; until then
-prices are pushed without the name.
+prices are pushed without the name. When more than one machine pushes, Brad's rows win: a row he
+pushed in the last 30 seconds is not overwritten by anyone else, so the others only take over when he
+stops (`PRIORITY_SOURCES` in the pusher).
 `py push_quotes_supabase.py --dry-run --once --today 2026-12-15` rolls and reads the watchlist for a
 chosen date without touching Supabase. The app ignores rows whose contract isn't a contract code, and
 hides quotes for contracts past their last trading day, but still uses the last one to price a
 position held on such a contract.
 
-## Option prices and implied vol (LSEG Workspace)
+## Market implied vol (IV-by-delta tables)
 
-`Start Option Quotes.bat` runs `push_option_quotes.py`. Open `Option Feed Prototype.xlsx` first, in an
-Excel where the LSEG tab is signed in (the script only attaches to it). Its `Corn_Prices`, `Soy_Prices` and
-`Wheat_Prices` sheets list each commodity's option chains (`0#C+`, `0#S+`, `0#W+`); for the nearest expiry
-on each of the first 3 futures, the script streams the futures and the calls and puts on the strike grid
-(5¢ corn and wheat, 10¢ soybeans) within ±8% of the futures price, writing those codes into the block's code
-column and re-centring them when the futures moves more than 3%. Workspace caps how many instruments Excel
-can stream (cells then show "Real-time subscription limit reached."), which is why whole chains aren't
-streamed. Every 30 seconds the bid/ask/last/close of each option, with its chain's futures from the same
-snapshot, is pushed to the Supabase `OptionQuotes` table (one-time setup: `supabase_option_quotes.sql`) and
-written to `_option_quotes_snapshot.json`, which the app reads locally when that table doesn't exist yet. The
-workbook and snapshot are LSEG data and gitignored.
+The same Quotes sheet holds a **Corn IV Feed** and a **Soybean IV Feed** table: one row per option month
+(`C_2027_01` = corn January 2027 options), one column per delta node (5P … 45P, ATM, 45C … 5C), linked
+to Brad's `Corn_Vol` / `Soybean_Vol` workbooks (LSEG mid IVs). The pusher reads them every cycle and
+pushes them to the Supabase `VolSurface` table (one-time setup: `supabase_vol_surface.sql`) and to
+`_vol_surface_snapshot.json`, which the app reads locally when that table doesn't exist yet. The values
+are only reliable while the market is open. Wheat has no table yet.
 
-The app (`vol_calculator/option_chain.py`) turns each expiry into a smile: the futures price the options
-imply by put-call parity near the money (correcting a futures quote taken a moment apart from the options),
-then each strike's vol solved with the app's own American pricer from the mid of a usable two-sided quote,
-using the OTM option (puts below, calls above; call and put averaged within 2% of the money) and dropping
-points more than 3 vol points off their neighbours. **ATM IV** in the Live Quotes box and in Breakevens by
-contract is the contract's nearest-expiry smile read at the live CQG price, so it follows the futures as it
-moves. **Vol smile** under the quotes box charts one expiry at a time with the live price and its ATM IV.
-Option expiries skip CBOT holidays that fall on a Friday (e.g. the Jan 2027 serial expires Thu 24 Dec).
+In the app (`vol_calculator/vol_surface.py`) each option month is mapped to its futures (serial months to
+the next listed one: corn Jan/Feb → March). **ATM IV** in the Live Quotes box and in Breakevens by
+contract is the ATM cell of the contract's nearest option month that hasn't expired. The IV at an
+option's own strike is read by delta: every node is placed on the call-delta axis (a 25-delta put at
+0.75, ATM at 0.50), and the strike's vol is found between the two neighbouring nodes around its Black-76
+call delta, solving vol and delta together. Nothing is filled in that the table doesn't have: a blank
+ATM cell, a strike next to a blank cell or past the 5-delta ends, and empty months all show --. **Vol
+smile** under the quotes box plots the table as it is, delta on the x axis (5P … ATM … 5C) and one line
+per chosen option month, with blank cells left as gaps, and lists the numbers underneath. Option
+expiries skip CBOT holidays that fall on a Friday (e.g. the Jan 2027 serial expires Thu 24 Dec).
 
 ## Portfolio screen
 
@@ -195,10 +194,14 @@ Hover to read the P&L at any price. A row of cards above the chart gives the **g
 (the daily move in ¢/bu, √(2·|Θ|/|Γ|) using the contract's own Gamma and Theta with Delta left out: any
 bigger move favours gamma, any smaller move favours theta) and the nearest exact breakeven on each side
 as a price and a move in cents, with the quadratic estimate underneath; the chart range (default ±30¢)
-widens to include them. **Breakevens by contract** lays every contract in the book out as a column:
-futures price, long/short gamma, gamma/theta breakeven, the breakeven vol it implies (move × √365 /
-price, the vol the market must realise for gamma to pay for theta), and the options' average Current
-Vol, and the market ATM IV (see Option prices and implied vol); -- where there is no feed for that contract.
+widens to include them. **Breakevens by contract** sits beside the chart, one column per contract with
+the selected one first and shaded: futures price, long/short gamma, gamma/theta breakeven, the
+**ATM gamma/theta breakeven** (the same √(2·|Θ|/|Γ|) for an at-the-money straddle on the nearest
+option month at the ATM IV, priced with the app's pricer), a green/red **verdict** (long gamma is good
+when your breakeven is smaller than the ATM one, short gamma when it is bigger), the breakeven vol it implies
+(move × √365 / price), the market ATM IV, the **market vol at your strikes** (the IV table read at each
+option's strike, weighted by |quantity| like Current Vol; -- if any option's strike has no value) and the options' average Current Vol (see
+Market implied vol); -- where there is no IV for that contract.
 
 All analysis charts are interactive (Altair, built in `vol_calculator/charts.py`). Hover readouts run in the browser without rerunning the app.
 **Payoff** draws each time step and the at-expiry payoff (dashed grey) over a ±% range (default 10%),
@@ -216,4 +219,4 @@ price and volatility moves applied in parallel across its contracts.
 - `vol_calculator/` -- the core package (pricing, Greeks, scenarios, structures, charts, CSV I/O).
 - `app.py` -- the Streamlit UI, a thin layer over `vol_calculator`.
 - `push_quotes_supabase.py` / `Start Live Quotes.bat` -- the live quote pusher (see Live quotes).
-- `push_option_quotes.py` / `Start Option Quotes.bat` -- the LSEG option price pusher (see Option prices).
+- `supabase_vol_surface.sql` -- one-time setup of the `VolSurface` table (see Market implied vol).

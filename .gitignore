@@ -24,8 +24,11 @@ _autosave_portfolio.csv
 # Real position/trade data -- not code, not for git
 Daily prop/
 
-# Live CQG quote workbook (see README, Live quotes)
+# Live CQG quote workbooks (see README, Live quotes) and the pusher's IV snapshot
 Live_Quotes.xls
+Live_Quotes.xlsx
+NEW_Live_Quotes_prototype.xls
+_vol_surface_snapshot.json
 Position_Analysis.xls*
 ~$*.xls*
 

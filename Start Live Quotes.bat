@@ -1,6 +1,7 @@
 @echo off
 cd /d "%~dp0"
-echo Starting live quotes push loop (Live_Quotes.xls -> Supabase -> Streamlit).
+echo Starting live quotes push loop (NEW_Live_Quotes_prototype.xls -> Supabase -> Streamlit).
+echo Pushes futures prices and the corn/soybean IV tables.
 echo Leave this window open while you want live prices on the website.
 echo Closing this window stops the live updates.
 echo.
