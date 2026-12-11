@@ -25,7 +25,7 @@ from datetime import date
 from scipy.optimize import brentq
 from scipy.stats import norm
 
-from .contracts import COMMODITIES
+from .contracts import _CME_MONTH_TO_NUMBER, COMMODITIES
 from .option_chain import futures_contract, option_expiry, underlying_future
 
 # Table header -> call delta.
@@ -115,6 +115,7 @@ def build_surfaces(rows, today=None):
         surfaces.append({
             "option_month": row["option_month"],
             "commodity": commodity,
+            "month": month,
             "underlying": futures_contract(underlying_future(commodity, month, year)),
             "label": f"{commodity} {date(year, month, 1):%b %Y}",
             "expiry": expiry,
@@ -186,11 +187,25 @@ def surfaces_for(surfaces, contract):
     return sorted((s for s in surfaces if s["underlying"] == contract), key=lambda s: s["expiry"])
 
 
-def atm_iv_for(surfaces, contract):
-    """ATM IV (decimal) of the contract's nearest option month, or None."""
+def standard_surface(surfaces, contract):
+    """
+    The contract's standard option month -- the one with its own month
+    letter (ZCH27 -> March options), never a serial -- or None when that
+    month has expired or isn't in the table.
+    """
 
-    candidates = surfaces_for(surfaces, contract)
-    return candidates[0]["atm"] if candidates else None
+    try:
+        month = _CME_MONTH_TO_NUMBER[str(contract)[-3]]
+    except (KeyError, IndexError):
+        return None
+    return next((s for s in surfaces_for(surfaces, contract) if s["month"] == month), None)
+
+
+def atm_iv_for(surfaces, contract):
+    """ATM IV (decimal): the ATM cell of the contract's standard option month, or None."""
+
+    surface = standard_surface(surfaces, contract)
+    return surface["atm"] if surface else None
 
 
 def surface_for_leg(surfaces, contract, expiry_date=None, days=None):

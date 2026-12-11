@@ -93,7 +93,10 @@ are only reliable while the market is open. Wheat has no table yet.
 
 In the app (`vol_calculator/vol_surface.py`) each option month is mapped to its futures (serial months to
 the next listed one: corn Jan/Feb → March). **ATM IV** in the Live Quotes box and in Breakevens by
-contract is the ATM cell of the contract's nearest option month that hasn't expired. The IV at an
+contract is the ATM cell of the contract's standard option month, the one with its own month letter
+(ZCH27 → March options, ZSK27 → May), never a serial; -- once that month has expired or its ATM cell is
+blank (e.g. ZCZ26 after the Dec options expire), with no fallback. The ATM gamma/theta breakeven uses the
+same month. The IV at an
 option's own strike is read by delta: every node is placed on the call-delta axis (a 25-delta put at
 0.75, ATM at 0.50), and the strike's vol is found between the two neighbouring nodes around its Black-76
 call delta, solving vol and delta together. Nothing is filled in that the table doesn't have: a blank

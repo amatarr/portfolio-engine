@@ -46,20 +46,26 @@ class SurfaceTests(unittest.TestCase):
         rows = [
             {"option_month": "C_2027_01", "ivs": SKEW},
             {"option_month": "C_2027_03", "ivs": {"ATM": 0.17, "25P": 0.18, "25C": 0.175}},
-            {"option_month": "C_2027_04", "ivs": {n: v for n, v in SKEW.items() if n != "ATM"}},  # ATM blank
+            {"option_month": "C_2027_04", "ivs": {n: v for n, v in SKEW.items() if n != "ATM"}},
+            {"option_month": "C_2027_05", "ivs": {n: v for n, v in SKEW.items() if n != "ATM"}},  # ATM blank
             {"option_month": "C_2026_12", "ivs": SKEW},   # expired 20 Nov 2026
             {"option_month": "C_2028_12", "ivs": {}},     # empty month
         ]
         self.surfaces = vs.build_surfaces(rows, TODAY)
 
     def test_months_map_to_futures_and_expiries(self):
-        self.assertEqual([s["option_month"] for s in self.surfaces], ["C_2027_01", "C_2027_03", "C_2027_04"])
+        self.assertEqual(
+            [s["option_month"] for s in self.surfaces], ["C_2027_01", "C_2027_03", "C_2027_04", "C_2027_05"]
+        )
         jan = self.surfaces[0]
         self.assertEqual((jan["underlying"], jan["expiry"], jan["days"]), ("ZCH27", date(2026, 12, 24), 17))
 
-    def test_atm_iv_is_the_nearest_months_atm_cell_only(self):
-        self.assertAlmostEqual(vs.atm_iv_for(self.surfaces, "ZCH27"), 0.15)
-        self.assertIsNone(vs.atm_iv_for(self.surfaces, "ZCK27"))  # blank ATM cell: not filled in
+    def test_atm_iv_is_the_standard_months_atm_cell_only(self):
+        # ZCH27: the March options, not the nearer January serial (0.15).
+        self.assertAlmostEqual(vs.atm_iv_for(self.surfaces, "ZCH27"), 0.17)
+        self.assertEqual(vs.standard_surface(self.surfaces, "ZCH27")["option_month"], "C_2027_03")
+        # ZCK27: May's ATM cell is blank -- no fallback to the April serial.
+        self.assertIsNone(vs.atm_iv_for(self.surfaces, "ZCK27"))
         self.assertIsNone(vs.atm_iv_for(self.surfaces, "ZCZ26"))
         self.assertIsNone(vs.atm_iv_for(self.surfaces, "ZCZ28"))
 

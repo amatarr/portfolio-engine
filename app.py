@@ -255,7 +255,7 @@ def _vol_surfaces():
 
 
 def _atm_iv(contract, surfaces=None):
-    """Market ATM IV (decimal) of the contract's nearest option month, or None."""
+    """Market ATM IV (decimal) of the contract's standard option month (ZCH27 -> March), or None."""
 
     return vol_surface.atm_iv_for(_vol_surfaces() if surfaces is None else surfaces, contract)
 
@@ -263,12 +263,12 @@ def _atm_iv(contract, surfaces=None):
 def _atm_gamma_theta_breakeven(contract, market, surfaces):
     """
     The market's gamma/theta breakeven (¢/day) for a contract: an
-    at-the-money straddle on its nearest option month, priced at the ATM IV
+    at-the-money straddle on its standard option month, priced at the ATM IV
     with our own pricer, through the same sqrt(2|Theta|/|Gamma|) as the
     book's. None without an ATM IV.
     """
 
-    surface = next(iter(vol_surface.surfaces_for(surfaces, contract)), None)
+    surface = vol_surface.standard_surface(surfaces, contract)
     if surface is None or surface["atm"] is None:
         return None
     price = market.price_for(contract)
@@ -1460,7 +1460,7 @@ def _render_quotes_box():
                 # One compact editable table per commodity. Keep it within
                 # its column and size it to show every contract row without
                 # an internal scrollbar. ATM IV: the ATM column of the
-                # contract's nearest option month on the IV table, in %.
+                # contract's standard option month (ZCH27 -> March, not a serial), in %.
                 prices = [float(_price_for(code)) for code in codes]
                 atm_ivs = []
                 for code in codes:
@@ -3615,11 +3615,11 @@ with tabs[8]:
                     st.dataframe(_breakeven_by_contract(portfolio, market, fs_contract), width="content")
                 st.caption(
                     "Selected contract first (shaded). **ATM gamma/theta breakeven**: the same "
-                    "√(2·|Θ|/|Γ|) for an at-the-money straddle on the nearest option month at the ATM IV, "
+                    "√(2·|Θ|/|Γ|) for an at-the-money straddle on the standard option month at the ATM IV, "
                     "the daily move the market prices in. **Verdict**: long gamma is good when your "
                     "breakeven is smaller than the ATM one, short gamma when it is bigger. Breakeven vol = "
-                    "move × √365 / price. **ATM IV** is the ATM column of the contract's nearest option "
-                    "month; **Market vol at your strikes** reads the IV table at each option's own strike "
+                    "move × √365 / price. **ATM IV** is the ATM column of the contract's standard option "
+                    "month (H → March, never a serial); **Market vol at your strikes** reads the IV table at each option's own strike "
                     "(its delta, between the two table points around it), weighted like Current Vol. -- "
                     "when the table has no value there: no option month, a blank ATM cell, a blank "
                     "neighbouring point or a strike past the 5-delta ends. Nothing is filled in."
